@@ -1,8 +1,6 @@
 //! ARM System Memory Management Unit (SMMU) v3 driver written in Rust.
 
 #![no_std]
-#![feature(const_option)]
-#![feature(const_nonnull_new)]
 
 #[macro_use]
 extern crate log;
@@ -45,7 +43,7 @@ register_structs! {
         (0x0020 => CR0: Cr0Reg),
         (0x0024 => CR0ACK: Cr0AckReg),
         (0x0028 => CR1: Cr1Reg),
-        (0x002c => CR2: ReadWrite<u32>),
+        (0x002c => CR2: Cr2Reg),
         (0x0030 => _reserved0),
         (0x0050 => IRQ_CTRL: ReadWrite<u32>),
         (0x0054 => IRQ_CTRLACK: ReadOnly<u32>),
@@ -60,14 +58,14 @@ register_structs! {
         (0x0090 => CMDQ_BASE: CmdQBaseReg),
         (0x0098 => CMDQ_PROD: CmdQProdReg),
         (0x009c => CMDQ_CONS: CmdQConsReg),
-        (0x00a0 => EVENTQ_BASE: ReadWrite<u64>),
+        (0x00a0 => EVENTQ_BASE: EventQBaseReg),
         (0x00a8 => _reserved4),
         (0x00b0 => EVENTQ_IRQ_CFG0: ReadWrite<u64>),
         (0x00b8 => EVENTQ_IRQ_CFG1: ReadWrite<u32>),
         (0x00bc => EVENTQ_IRQ_CFG2: ReadWrite<u32>),
         (0x00c0 => _reserved5),
-        (0x100a8 => EVENTQ_PROD: ReadWrite<u32>),
-        (0x100ac => EVENTQ_CONS: ReadWrite<u32>),
+        (0x100a8 => EVENTQ_PROD: EventQProdReg),
+        (0x100ac => EVENTQ_CONS: EventQConsReg),
         (0x100b0 => _reserved6),
         (0x20000 => @END),
     }
@@ -78,10 +76,13 @@ pub struct SMMUv3<H: PagingHandler> {
     base: NonNull<SMMUv3Regs>,
     stream_table: LinearStreamTable<H>,
     cmd_queue: Queue<H>,
+    event_queue: Queue<H>,
 }
 
 unsafe impl<H: PagingHandler> Send for SMMUv3<H> {}
 unsafe impl<H: PagingHandler> Sync for SMMUv3<H> {}
+
+const ARM_SMMU_SYNC_TIMEOUT: usize = 0x1000000;
 
 impl<H: PagingHandler> SMMUv3<H> {
     /// Construct a new SMMUv3 instance from the base address.
@@ -90,17 +91,14 @@ impl<H: PagingHandler> SMMUv3<H> {
             base: NonNull::new(base).unwrap().cast(),
             stream_table: LinearStreamTable::uninit(),
             cmd_queue: Queue::uninit(),
+            event_queue: Queue::uninit(),
         }
     }
 
     /// Initialize the SMMUv3 instance.
     pub fn init(&mut self) {
         let sid_max_bits = self.regs().IDR1.read(IDR1::SIDSIZE);
-        info!(
-            "Max SID bits: {}, max SIE count {}",
-            sid_max_bits,
-            1 << sid_max_bits
-        );
+        info!("Max SID bits: {}, max SIE count {}", sid_max_bits, 1 << sid_max_bits);
 
         if sid_max_bits >= 7
             && self.regs().IDR0.read(IDR0::ST_LEVEL) == IDR0::ST_LEVEL::LinearStreamTable.into()
@@ -109,24 +107,14 @@ impl<H: PagingHandler> SMMUv3<H> {
             panic!("Smmuv3 the system must support for 2-level table");
         }
 
-        self.stream_table.init(sid_max_bits);
-
-        self.regs().STRTAB_BASE.write(
-            STRTAB_BASE::RA::Enable
-                + STRTAB_BASE::ADDR.val(self.stream_table.base_addr().as_usize() as u64 >> 6),
-        );
-
-        self.regs()
-            .STRTAB_BASE_CFG
-            .write(STRTAB_BASE_CFG::FMT::Linear + STRTAB_BASE_CFG::LOG2SIZE.val(sid_max_bits));
-
-        let cmdqs_log2 = self.regs().IDR1.read(IDR1::CMDQS);
+        let cmdqs_log2 = H::CMDQ_EVENTQ_BITS_SET;
         self.cmd_queue.init(cmdqs_log2);
         self.regs().CMDQ_BASE.write(
             CMDQ_BASE::RA::ReadAllocate
                 + CMDQ_BASE::ADDR.val(self.cmd_queue.base_addr().as_usize() as u64 >> 5)
                 + CMDQ_BASE::LOG2SIZE.val(cmdqs_log2 as _),
         );
+
         self.regs()
             .CMDQ_PROD
             .write(CMDQ_PROD::WR.val(self.cmd_queue.prod_value()));
@@ -134,7 +122,10 @@ impl<H: PagingHandler> SMMUv3<H> {
             .CMDQ_CONS
             .write(CMDQ_CONS::RD.val(self.cmd_queue.cons_value()));
 
+        self.stream_table_init();
+
         self.enable();
+
     }
 
     fn enable(&mut self) {
@@ -147,17 +138,32 @@ impl<H: PagingHandler> SMMUv3<H> {
                 + CR1::QUEUE_SH::InnerShareable,
         );
 
-        self.regs().CR0.write(CR0::SMMUEN::Enable);
-
-        const ARM_SMMU_SYNC_TIMEOUT: usize = 0x1000000;
+        self.regs().CR2.write(CR2::VALID::defaul);
+        self.regs()
+            .CR0
+            .write(CR0::SMMUEN::Enable + CR0::CMDQEN::Enable);
 
         for _timeout in 0..ARM_SMMU_SYNC_TIMEOUT {
-            if self.regs().CR0ACK.is_set(CR0ACK::SMMUEN) {
+            if self.regs().CR0ACK.is_set(CR0ACK::SMMUEN)
+                && self.regs().CR0ACK.is_set(CR0ACK::CMDQEN)
+            {
                 info!("SMMUv3 enabled");
                 return;
             }
         }
-        error!("CR0 write err!");
+        error!("SMMUv3 enabled timeout");
+    }
+
+    pub fn stream_table_init(&mut self) {
+        self.stream_table.init(H::SID_BITS_SET);
+
+        self.regs().STRTAB_BASE_CFG.write(
+            STRTAB_BASE_CFG::FMT::Linear + STRTAB_BASE_CFG::LOG2SIZE.val(H::SID_BITS_SET),
+        );
+        self.regs().STRTAB_BASE.write(
+            STRTAB_BASE::RA::Enable
+                + STRTAB_BASE::ADDR.val(self.stream_table.base_addr().as_usize() as u64 >> 6),
+        );
     }
 
     /// Get the SMMUv3 registers.
@@ -182,32 +188,33 @@ impl<H: PagingHandler> SMMUv3<H> {
         while self.cmd_queue.full() {
             warn!("Command queue is full, try consuming");
             let cmdq_cons = self.regs().CMDQ_CONS.get();
-            if cmdq_cons & CMDQ_CONS::ERR.mask != 0 {
+            if cmdq_cons & (CMDQ_CONS::ERR.mask << CMDQ_CONS::ERR.shift) != 0 {
                 warn!(
                     "CMDQ_CONS ERR code {}",
-                    (cmdq_cons & CMDQ_CONS::ERR.mask) >> CMDQ_CONS::ERR.shift
+                    (cmdq_cons & (CMDQ_CONS::ERR.mask << CMDQ_CONS::ERR.shift)) >> CMDQ_CONS::ERR.shift
                 );
             }
 
-            let cons_value = cmdq_cons & CMDQ_CONS::RD.mask;
+            let cons_value = cmdq_cons & (CMDQ_CONS::RD.mask << CMDQ_CONS::RD.shift);
             self.cmd_queue.set_cons_value(cons_value);
         }
 
-        self.cmd_queue.cmd_insert(cmd);
+        self.cmd_queue.cmd_insert(cmd.clone());
+
         self.regs()
             .CMDQ_PROD
             .write(CMDQ_PROD::WR.val(self.cmd_queue.prod_value()));
 
         while !self.cmd_queue.empty() {
-            debug!("Command queue is not empty, consuming");
+            trace!("Command queue is not empty, consuming");
             let cmdq_cons = self.regs().CMDQ_CONS.get();
-            if cmdq_cons & CMDQ_CONS::ERR.mask != 0 {
+            if cmdq_cons & (CMDQ_CONS::ERR.mask << CMDQ_CONS::ERR.shift) != 0 {
                 warn!(
                     "CMDQ_CONS ERR code {}",
-                    (cmdq_cons & CMDQ_CONS::ERR.mask) >> CMDQ_CONS::ERR.shift
+                    (cmdq_cons & (CMDQ_CONS::ERR.mask << CMDQ_CONS::ERR.shift)) >> CMDQ_CONS::ERR.shift
                 );
             }
-            let cons_value = cmdq_cons & CMDQ_CONS::RD.mask;
+            let cons_value = cmdq_cons & (CMDQ_CONS::RD.mask << CMDQ_CONS::RD.shift);
             self.cmd_queue.set_cons_value(cons_value);
         }
 
@@ -219,9 +226,18 @@ impl<H: PagingHandler> SMMUv3<H> {
     /// Add a passthrough device, updating the stream table.
     pub fn add_device(&mut self, sid: usize, vmid: usize, s2pt_base: PhysAddr) {
         let cmd = Cmd::cmd_cfgi_ste(sid as u32);
-        self.add_cmd(cmd, true);
 
         self.stream_table
             .set_s2_translated_ste(sid, vmid, s2pt_base);
+
+        self.add_cmd(cmd, true);
+
+        //prefetch can optimize the initial use STE lookup time
+        self.cmd_prefetch(sid);
+    }
+
+    pub fn cmd_prefetch(&mut self, sid: usize) {
+        let cmd = Cmd::cmd_prefetch_config(sid as u32);
+        self.add_cmd(cmd, true);
     }
 }

@@ -1,5 +1,4 @@
-use core::mem::size_of;
-
+use core::sync::atomic::{Ordering, fence};
 use memory_addr::{align_up_4k, va, VirtAddr, PAGE_SIZE_4K};
 
 use crate::hal::PagingHandler;
@@ -9,18 +8,19 @@ use crate::hal::PagingHandler;
 /// Each circular buffer is 2^n-items in size, where 0 <= n <= 19.
 /// An implementation might support fewer than 19 bits of index.
 /// Each PROD and CONS register is 20 bits to accommodate the maximum 19-bit index plus the wrap bit.
-pub const MAX_CMDQS: u32 = 19;
+pub const MAX_CMD_EVENT_QS: u32 = 19;
 
 /// Chapter 4.
 /// Commands 4.1. Commands overview
 /// 4.1 Commands overview
 /// 4.1.1 Command opcodes
+const CMD_PREFETCH_CONFIG: u64 = 0x01;
 const CMD_CFGI_STE: u64 = 0x03;
 const CMD_SYNC: u64 = 0x46;
 
 const CMDQ_ENT_DWORDS: usize = 2;
 
-#[derive(Default)]
+#[derive(Default, Debug, Clone)]
 #[repr(C)]
 pub struct Cmd([u64; CMDQ_ENT_DWORDS]);
 
@@ -51,13 +51,29 @@ impl Cmd {
         cmd.0[0] |= CMD_SYNC;
         cmd
     }
+
+    pub fn cmd_prefetch_config(stream_id: u32) -> Self {
+        const CMD_PREFETCH_CONFIG_SID_OFFSET: u64 = 32;
+        let mut cmd = Self::default();
+        cmd.0[0] |= CMD_PREFETCH_CONFIG; 
+        cmd.0[0] |= (stream_id as u64) << CMD_PREFETCH_CONFIG_SID_OFFSET;
+        cmd
+    }
+
+    pub fn cmd_cfgi_all() -> Self {
+        const CMD_CFGI_ALL: u64 = 0x04;
+        let mut cmd = Self::default();
+        cmd.0[0] |= CMD_CFGI_ALL;
+        cmd.0[1] = 31;
+        cmd
+    }
 }
 
 /// 3.5 Command and Event queues
 pub struct Queue<H: PagingHandler> {
     base: VirtAddr,
     queue_size: u32,
-    cmdqs: u32,
+    qs: u32,//log2(queue_size),
     prod: u32,
     cons: u32,
     _marker: core::marker::PhantomData<H>,
@@ -68,22 +84,29 @@ impl<H: PagingHandler> Queue<H> {
         Self {
             base: va!(0xdead_beef),
             queue_size: 0,
-            cmdqs: 0,
+            qs: 0,
             prod: 0,
             cons: 0,
             _marker: core::marker::PhantomData,
         }
     }
 
-    pub fn init(&mut self, cmdqs: u32) {
+    pub fn init(&mut self, qs: u32) {
         assert_eq!(size_of::<Cmd>(), CMDQ_ENT_DWORDS << 3);
 
-        let cmdqs = u32::min(cmdqs, MAX_CMDQS);
-        self.cmdqs = cmdqs;
-        self.queue_size = 1 << cmdqs;
+        let qs = u32::min(qs, MAX_CMD_EVENT_QS);
+        self.qs = qs;
+        self.queue_size = 1 << qs;
 
         let num_pages = align_up_4k(self.queue_size as usize * size_of::<Cmd>()) / PAGE_SIZE_4K;
         self.base = H::phys_to_virt(H::alloc_pages(num_pages).expect("Failed to allocate queue"));
+        debug!(
+            "Queue base address: {:?}, size: {}, qs: {}, num_pages: {}",
+            self.base,
+            self.queue_size,
+            self.qs,
+            num_pages
+        );
     }
 
     pub fn base_addr(&self) -> VirtAddr {
@@ -99,18 +122,20 @@ impl<H: PagingHandler> Queue<H> {
     }
 
     pub fn set_cons_value(&mut self, cons: u32) {
-        if cons & !((1 << self.cmdqs) - 1) != 0 {
-            warn!("Invalid cons value {}", cons);
+        //Bit [QS]: WR_WRAP - Command queue write index wrap flag.
+        //Bits [QS-1:0]: WR - Command queue write index
+        if cons >= 1 << (self.qs + 1) {
+            panic!("cons value {} exceeds queue size {}", cons, self.queue_size);
         }
         self.cons = cons;
     }
 
     fn prod_wr_wrap(&self) -> bool {
-        self.prod & (1 << self.cmdqs) != 0
+        self.prod & (1 << self.qs) != 0
     }
 
     fn cons_rd_wrap(&self) -> bool {
-        self.cons & (1 << self.cmdqs) != 0
+        self.cons & (1 << self.qs) != 0
     }
 
     fn prod_wr(&self) -> u32 {
@@ -125,17 +150,15 @@ impl<H: PagingHandler> Queue<H> {
         let mut current_proc_wq = self.prod_wr();
         let mut current_proc_wrap = self.prod_wr_wrap();
         current_proc_wq += 1;
-
         // Check overflow, update wrap bit.
         if (current_proc_wq & (self.queue_size - 1)) == 0 {
             current_proc_wq %= self.queue_size;
             current_proc_wrap = !current_proc_wrap;
         }
 
-        assert!(current_proc_wq & !((1 << self.cmdqs) - 1) == 0);
-
+        assert!(current_proc_wq & !((1 << self.qs) - 1) == 0);
         let current_proc_wrap_bit = if current_proc_wrap {
-            1 << self.cmdqs
+            1 << self.qs
         } else {
             0
         };
@@ -158,9 +181,15 @@ impl<H: PagingHandler> Queue<H> {
     pub fn cmd_insert(&mut self, cmd: Cmd) {
         let idx = self.prod_wr() as usize;
         let base = self.base.as_mut_ptr() as *mut Cmd;
+        let cmdq_addr = unsafe { base.add(idx) };
+
         unsafe {
-            base.add(idx).write(cmd);
+            cmdq_addr.write(cmd);
         }
+        fence(Ordering::Release);//强制保序，强度较弱，可更换成mbarrier库
+
+        H::flush(cmdq_addr as usize, size_of::<Cmd>());
+        
         self.inc_proc_wq();
     }
 }
@@ -176,6 +205,9 @@ mod test {
     struct DummyPagingHandler {}
 
     impl crate::hal::PagingHandler for DummyPagingHandler {
+        const SID_BITS_SET: u32 = 16;
+        const CMDQ_EVENTQ_BITS_SET: u32 = 8;
+
         fn alloc_pages(pages: usize) -> Option<PhysAddr> {
             assert!(pages == 1);
             Some(pa!(unsafe { DUMMY_PAGE.as_mut_ptr() } as usize))
@@ -187,6 +219,10 @@ mod test {
 
         fn dealloc_pages(paddr: PhysAddr, _num_pages: usize) {
             assert!(paddr == pa!(unsafe { DUMMY_PAGE.as_mut_ptr() } as usize));
+        }
+
+        fn flush(start: usize, len: usize) {
+            info!("Flush called, start: {}, len: {}", start, len);
         }
     }
 
